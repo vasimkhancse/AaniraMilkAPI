@@ -1,9 +1,33 @@
+const path = require('path');
 const { Pool } = require('pg');
-require('dotenv').config();
+require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 
-const connectionString =
-  process.env.DATABASE_URL ||
-  'postgresql://neondb_owner:npg_XQEkwOo8Lr7J@ep-sparkling-dust-b4ztwx0b-pooler.c-6.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require';
+const rawConnectionString = process.env.DATABASE_URL;
+if (!rawConnectionString) {
+  throw new Error('DATABASE_URL environment variable is required');
+}
+
+// pg-connection-string overwrites Pool's `ssl` option when `sslmode` is in the URL.
+// Ensure `uselibpqcompat=true` is set for `prefer`/`require` without a root cert so
+// self-signed/managed DB certs (e.g. Aiven) connect with `rejectUnauthorized: false`.
+function normalizeConnectionString(urlString) {
+  try {
+    const parsed = new URL(urlString);
+    const sslmode = parsed.searchParams.get('sslmode');
+    if (
+      (sslmode === 'require' || sslmode === 'prefer') &&
+      !parsed.searchParams.has('sslrootcert') &&
+      !parsed.searchParams.has('uselibpqcompat')
+    ) {
+      parsed.searchParams.set('uselibpqcompat', 'true');
+    }
+    return parsed.toString();
+  } catch {
+    return urlString;
+  }
+}
+
+const connectionString = normalizeConnectionString(rawConnectionString);
 
 const pool = new Pool({
   connectionString,
