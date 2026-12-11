@@ -2,11 +2,19 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db/pool');
 
+function normalizeYearMonth(month) {
+  if (typeof month === 'string' && /^\d{4}-\d{2}$/.test(month.trim())) {
+    return month.trim();
+  }
+  return new Date().toISOString().slice(0, 7);
+}
+
 // GET /api/reports/monthly-summary?month=YYYY-MM&areaId=...
 router.get('/monthly-summary', async (req, res) => {
   try {
     const { month, areaId } = req.query;
-    const targetMonth = month || new Date().toISOString().slice(0, 7); // 'YYYY-MM'
+    const targetMonth = normalizeYearMonth(month); // 'YYYY-MM'
+    const monthStart = `${targetMonth}-01`;
 
     // Get all active customers first (optionally filtered by area)
     let custQuery = `
@@ -27,40 +35,37 @@ router.get('/monthly-summary', async (req, res) => {
     }
     custQuery += ` ORDER BY COALESCE(c.sequence, 0) ASC, c.name ASC`;
 
-    const customersResult = await db.query(custQuery, custParams);
-    const customers = customersResult.rows;
-
-    // Get deliveries for this month
-    let delQuery = `
+    // Aggregate monthly deliveries directly in PostgreSQL using indexed date range
+    let aggQuery = `
       SELECT 
-        d.id,
         d.customer_id as "customerId",
-        COALESCE(c.name, d.customer_name) as "customerName",
-        TO_CHAR(d.date, 'YYYY-MM-DD') as "date",
-        d.shift,
-        d.qty::float as "qty",
-        d.rate::float as "rate",
-        d.amount::float as "amount",
-        d.supply_boy_id as "supplyBoyId",
-        COALESCE(d.area_id, c.area_id) as "areaId",
-        COALESCE(c.sequence, 0)::int as "sequence"
+        MAX(COALESCE(c.name, d.customer_name)) as "customerName",
+        COALESCE(c.area_id, MAX(d.area_id)) as "areaId",
+        COALESCE(c.sequence, 0)::int as "sequence",
+        COALESCE(SUM(d.qty), 0)::float as "totalMilk",
+        COALESCE(SUM(d.amount), 0)::float as "totalAmount",
+        COUNT(d.id)::int as "deliveryCount"
       FROM deliveries d
       LEFT JOIN customers c ON d.customer_id = c.id
-      WHERE TO_CHAR(d.date, 'YYYY-MM') = $1
+      WHERE d.date >= $1::date
+        AND d.date < ($1::date + INTERVAL '1 month')
     `;
-    const delParams = [targetMonth];
+    const aggParams = [monthStart];
 
     if (areaId && areaId !== 'all') {
-      delParams.push(areaId);
-      delQuery += ` AND (d.area_id = $2 OR c.area_id = $2)`;
+      aggParams.push(areaId);
+      aggQuery += ` AND COALESCE(c.area_id, d.area_id) = $2`;
     }
 
-    delQuery += ` ORDER BY d.date ASC, d.shift ASC`;
+    aggQuery += ` GROUP BY d.customer_id, c.area_id, c.sequence`;
 
-    const deliveriesResult = await db.query(delQuery, delParams);
-    const deliveries = deliveriesResult.rows;
+    const [customersResult, aggResult] = await Promise.all([
+      db.query(custQuery, custParams),
+      db.query(aggQuery, aggParams),
+    ]);
+    const customers = customersResult.rows;
+    const aggregatedRows = aggResult.rows;
 
-    // Aggregate per customer
     const customerMap = {};
     customers.forEach((c) => {
       customerMap[c.customerId] = {
@@ -72,37 +77,29 @@ router.get('/monthly-summary', async (req, res) => {
         totalMilk: 0,
         totalAmount: 0,
         deliveryCount: 0,
-        entries: [],
       };
     });
 
-    deliveries.forEach((del) => {
-      if (!customerMap[del.customerId]) {
-        customerMap[del.customerId] = {
-          customerId: del.customerId,
-          customerName: del.customerName || 'Customer',
+    aggregatedRows.forEach((row) => {
+      if (!customerMap[row.customerId]) {
+        customerMap[row.customerId] = {
+          customerId: row.customerId,
+          customerName: row.customerName || 'Customer',
           phone: '',
-          areaId: del.areaId || 'area-1',
-          sequence: del.sequence || 0,
+          areaId: row.areaId || 'area-1',
+          sequence: row.sequence || 0,
           totalMilk: 0,
           totalAmount: 0,
           deliveryCount: 0,
-          entries: [],
         };
       }
-      const item = customerMap[del.customerId];
-      item.totalMilk += Number(del.qty || 0);
-      item.totalAmount += Number(del.amount || 0);
-      item.deliveryCount += 1;
-      item.entries.push(del);
+      const item = customerMap[row.customerId];
+      item.totalMilk = Math.round(Number(row.totalMilk || 0) * 100) / 100;
+      item.totalAmount = Math.round(Number(row.totalAmount || 0));
+      item.deliveryCount = Number(row.deliveryCount || 0);
     });
 
     const customerSummaries = Object.values(customerMap)
-      .map((c) => ({
-        ...c,
-        totalMilk: Math.round(c.totalMilk * 100) / 100,
-        totalAmount: Math.round(c.totalAmount),
-      }))
       .sort((a, b) => (a.sequence || 0) - (b.sequence || 0) || a.customerName.localeCompare(b.customerName));
 
     const grandTotalMilk = customerSummaries.reduce((sum, c) => sum + c.totalMilk, 0);
@@ -126,7 +123,8 @@ router.get('/monthly-summary', async (req, res) => {
 router.get('/monthly-area-matrix', async (req, res) => {
   try {
     const { month, areaId } = req.query;
-    const targetMonth = month || new Date().toISOString().slice(0, 7); // 'YYYY-MM'
+    const targetMonth = normalizeYearMonth(month); // 'YYYY-MM'
+    const monthStart = `${targetMonth}-01`;
 
     // Compute days in month
     const [yearStr, monthStr] = targetMonth.split('-');
@@ -162,22 +160,23 @@ router.get('/monthly-area-matrix', async (req, res) => {
     const custRes = await db.query(custQuery, custParams);
     const customers = custRes.rows;
 
-    // Fetch deliveries for month
+    // Fetch daily totals per customer for month (uses indexed date range)
     let delQuery = `
       SELECT 
-        customer_id as "customerId",
-        TO_CHAR(date, 'YYYY-MM-DD') as "date",
-        shift,
-        qty::float as "qty",
-        amount::float as "amount"
-      FROM deliveries
-      WHERE TO_CHAR(date, 'YYYY-MM') = $1
+        d.customer_id as "customerId",
+        TO_CHAR(d.date, 'YYYY-MM-DD') as "date",
+        COALESCE(SUM(d.qty), 0)::float as "qty"
+      FROM deliveries d
+      LEFT JOIN customers c ON d.customer_id = c.id
+      WHERE d.date >= $1::date
+        AND d.date < ($1::date + INTERVAL '1 month')
     `;
-    const delParams = [targetMonth];
+    const delParams = [monthStart];
     if (areaId && areaId !== 'all') {
       delParams.push(areaId);
-      delQuery += ` AND area_id = $2`;
+      delQuery += ` AND COALESCE(c.area_id, d.area_id) = $2`;
     }
+    delQuery += ` GROUP BY d.customer_id, d.date`;
     const delRes = await db.query(delQuery, delParams);
     const deliveries = delRes.rows;
 
@@ -286,7 +285,8 @@ router.get('/customer-bill', async (req, res) => {
       return res.status(400).json({ error: 'customerId is required' });
     }
 
-    const targetMonth = month || new Date().toISOString().slice(0, 7);
+    const targetMonth = normalizeYearMonth(month);
+    const monthStart = `${targetMonth}-01`;
 
     // Get customer details
     const custResult = await db.query(`
@@ -324,9 +324,11 @@ router.get('/customer-bill', async (req, res) => {
         area_id as "areaId",
         recorded_at as "recordedAt"
       FROM deliveries
-      WHERE customer_id = $1 AND TO_CHAR(date, 'YYYY-MM') = $2
+      WHERE customer_id = $1
+        AND date >= $2::date
+        AND date < ($2::date + INTERVAL '1 month')
       ORDER BY date ASC, shift ASC
-    `, [customerId, targetMonth]);
+    `, [customerId, monthStart]);
 
     const entries = delResult.rows;
     const totalMilk = entries.reduce((sum, e) => sum + Number(e.qty || 0), 0);

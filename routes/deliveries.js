@@ -2,10 +2,34 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db/pool');
 
+function parseMonthStart(monthStr) {
+  if (typeof monthStr === 'string' && /^\d{4}-\d{2}$/.test(monthStr.trim())) {
+    return `${monthStr.trim()}-01`;
+  }
+  return null;
+}
+
+// GET /api/deliveries/meta - lightweight distinct dates & months for calendar dots and month selectors
+router.get('/meta', async (req, res) => {
+  try {
+    const datesRes = await db.query(`
+      SELECT TO_CHAR(sub.date, 'YYYY-MM-DD') as date
+      FROM (SELECT DISTINCT date FROM deliveries) sub
+      ORDER BY sub.date DESC
+    `);
+    const dates = datesRes.rows.map((r) => r.date).filter(Boolean);
+    const months = Array.from(new Set(dates.map((d) => d.slice(0, 7))));
+    res.json({ months, dates });
+  } catch (err) {
+    console.error('Error fetching delivery metadata:', err);
+    res.status(500).json({ error: 'Failed to fetch delivery metadata', details: err.message });
+  }
+});
+
 // GET deliveries with optional filters
 router.get('/', async (req, res) => {
   try {
-    const { date, shift, customerId, month, areaId } = req.query;
+    const { date, shift, customerId, month, areaId, limit, offset } = req.query;
     let query = `
       SELECT 
         d.id,
@@ -17,7 +41,7 @@ router.get('/', async (req, res) => {
         d.rate::float as "rate",
         d.amount::float as "amount",
         d.supply_boy_id as "supplyBoyId",
-        COALESCE(d.area_id, c.area_id) as "areaId",
+        COALESCE(c.area_id, d.area_id) as "areaId",
         d.recorded_at as "recordedAt"
       FROM deliveries d
       LEFT JOIN customers c ON d.customer_id = c.id
@@ -26,8 +50,8 @@ router.get('/', async (req, res) => {
     const params = [];
 
     if (date) {
-      params.push(date);
-      query += ` AND d.date = $${params.length}`;
+      params.push(date.slice(0, 10));
+      query += ` AND d.date = $${params.length}::date`;
     }
 
     if (shift) {
@@ -40,18 +64,35 @@ router.get('/', async (req, res) => {
       query += ` AND d.customer_id = $${params.length}`;
     }
 
-    if (month) {
-      // month: '2026-10'
-      params.push(`${month}%`);
-      query += ` AND TO_CHAR(d.date, 'YYYY-MM') LIKE $${params.length}`;
+    const monthStart = parseMonthStart(month);
+    if (monthStart) {
+      params.push(monthStart);
+      query += ` AND d.date >= $${params.length}::date AND d.date < ($${params.length}::date + INTERVAL '1 month')`;
     }
 
     if (areaId && areaId !== 'all') {
       params.push(areaId);
-      query += ` AND (d.area_id = $${params.length} OR c.area_id = $${params.length})`;
+      query += ` AND COALESCE(c.area_id, d.area_id) = $${params.length}`;
     }
 
     query += ` ORDER BY d.date DESC, d.shift ASC, d.customer_name ASC`;
+
+    // Guard against unbounded full-table scans when no scoping filter is passed
+    const isScoped = Boolean(date || monthStart || customerId);
+    const parsedLimit = limit ? parseInt(limit, 10) : null;
+    if (parsedLimit && !isNaN(parsedLimit) && parsedLimit > 0) {
+      params.push(Math.min(parsedLimit, 50000));
+      query += ` LIMIT $${params.length}`;
+    } else if (!isScoped) {
+      params.push(5000);
+      query += ` LIMIT $${params.length}`;
+    }
+
+    const parsedOffset = offset ? parseInt(offset, 10) : null;
+    if (parsedOffset && !isNaN(parsedOffset) && parsedOffset >= 0) {
+      params.push(parsedOffset);
+      query += ` OFFSET $${params.length}`;
+    }
 
     const result = await db.query(query, params);
     res.json(result.rows);

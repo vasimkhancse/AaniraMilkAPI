@@ -84,6 +84,8 @@ async function initDb() {
       CREATE INDEX IF NOT EXISTS idx_deliveries_date_shift ON deliveries(date, shift);
       CREATE INDEX IF NOT EXISTS idx_deliveries_customer ON deliveries(customer_id);
       CREATE INDEX IF NOT EXISTS idx_deliveries_date ON deliveries(date);
+      CREATE INDEX IF NOT EXISTS idx_deliveries_customer_date ON deliveries(customer_id, date);
+      CREATE INDEX IF NOT EXISTS idx_deliveries_area_date ON deliveries(area_id, date);
     `);
 
     // Seed default settings if missing

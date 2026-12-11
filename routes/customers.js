@@ -394,42 +394,53 @@ router.put('/:id', async (req, res) => {
       ? parseInt(sequence, 10)
       : null;
 
-    const result = await db.query(`
-      UPDATE customers 
-      SET 
-        name = COALESCE($1, name),
-        phone = COALESCE($2, phone),
-        area_id = COALESCE($3, area_id),
-        default_morning_qty = COALESCE($4, default_morning_qty),
-        default_evening_qty = COALESCE($5, default_evening_qty),
-        price_per_liter = COALESCE($6, price_per_liter),
-        sequence = COALESCE($7, sequence),
-        active = COALESCE($8, active),
-        updated_at = CURRENT_TIMESTAMP
-      WHERE id = $9
-      RETURNING 
-        id, 
-        name, 
-        phone, 
-        area_id as "areaId", 
-        default_morning_qty::float as "defaultMorningQty", 
-        default_evening_qty::float as "defaultEveningQty", 
-        price_per_liter::float as "pricePerLiter", 
-        COALESCE(sequence, 0)::int as "sequence",
+    const result = await db.transaction(async (client) => {
+      const updated = await client.query(`
+        UPDATE customers 
+        SET 
+          name = COALESCE($1, name),
+          phone = COALESCE($2, phone),
+          area_id = COALESCE($3, area_id),
+          default_morning_qty = COALESCE($4, default_morning_qty),
+          default_evening_qty = COALESCE($5, default_evening_qty),
+          price_per_liter = COALESCE($6, price_per_liter),
+          sequence = COALESCE($7, sequence),
+          active = COALESCE($8, active),
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = $9
+        RETURNING 
+          id, 
+          name, 
+          phone, 
+          area_id as "areaId", 
+          default_morning_qty::float as "defaultMorningQty", 
+          default_evening_qty::float as "defaultEveningQty", 
+          price_per_liter::float as "pricePerLiter", 
+          COALESCE(sequence, 0)::int as "sequence",
+          active,
+          created_at as "createdAt",
+          updated_at as "updatedAt"
+      `, [
+        name ? name.trim() : null,
+        formattedPhone !== undefined ? formattedPhone : phone,
+        areaId,
+        defaultMorningQty !== undefined ? parseFloat(defaultMorningQty) : null,
+        defaultEveningQty !== undefined ? parseFloat(defaultEveningQty) : null,
+        pricePerLiter !== undefined ? parseFloat(pricePerLiter) : null,
+        seqVal,
         active,
-        created_at as "createdAt",
-        updated_at as "updatedAt"
-    `, [
-      name ? name.trim() : null,
-      formattedPhone !== undefined ? formattedPhone : phone,
-      areaId,
-      defaultMorningQty !== undefined ? parseFloat(defaultMorningQty) : null,
-      defaultEveningQty !== undefined ? parseFloat(defaultEveningQty) : null,
-      pricePerLiter !== undefined ? parseFloat(pricePerLiter) : null,
-      seqVal,
-      active,
-      id,
-    ]);
+        id,
+      ]);
+
+      if (updated.rows.length > 0 && areaId) {
+        await client.query(
+          `UPDATE deliveries SET area_id = $1 WHERE customer_id = $2 AND area_id IS DISTINCT FROM $1`,
+          [updated.rows[0].areaId, id]
+        );
+      }
+
+      return updated;
+    });
 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Customer not found' });
